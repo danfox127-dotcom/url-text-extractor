@@ -4,6 +4,7 @@ from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 from bs4 import BeautifulSoup, NavigableString
 from docx import Document
+from docx.shared import Pt, RGBColor
 from io import BytesIO
 import zipfile
 import time
@@ -17,6 +18,10 @@ import logging
 import tempfile
 import os
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import csv
+from datetime import datetime
+
+from naming import url_slug, dedupe_slugs, batch_zip_name, clean_page_title
 
 # --- 1. SET PAGE CONFIG (Must be first) ---
 st.set_page_config(page_title="CUIMC Web Extractor", page_icon="🩺", layout="wide")
@@ -32,6 +37,8 @@ if 'active_name' not in st.session_state:
     st.session_state.active_name = ""
 if 'bulk_zip' not in st.session_state:
     st.session_state.bulk_zip = None
+if 'bulk_zip_name' not in st.session_state:
+    st.session_state.bulk_zip_name = None
 
 # --- 3. CUIMC THEMING ---
 def apply_custom_style():
@@ -207,17 +214,23 @@ def extract_content(url, retries=2):
             response.raise_for_status()
             soup = BeautifulSoup(response.text, 'html.parser')
 
-            page_title = soup.find('h1')
-            if page_title:
-                title_text = page_title.get_text().strip()
-            else:
-                url_parts = [p for p in url.split('/') if p]
-                title_text = url_parts[-1] if url_parts else "Extracted_Page"
+            # Read <title> before anything is stripped; it is the best fallback.
+            doc_title = soup.find('title')
+            doc_title_text = clean_page_title(doc_title.get_text()) if doc_title else ''
 
+            # Strip site chrome FIRST, so the h1 we find below is the page's own
+            # heading rather than the site-branding h1 that lives in the header.
             for element in soup(["script", "style", "nav", "footer", "header", "form", "iframe", "noscript"]):
                 element.decompose()
 
-            content_area = soup.find('main') or soup.find('article') or soup.body
+            content_area = soup.find('main') or soup.find('article') or soup.body or soup
+
+            page_title = content_area.find('h1')
+            title_text = re.sub(r'\s+', ' ', page_title.get_text()).strip() if page_title else ''
+            if not title_text:
+                title_text = doc_title_text
+            if not title_text:
+                title_text = url_slug(url)
             formatted_data = []
             tags_to_save = ['p', 'h1', 'h2', 'h3', 'h4', 'li', 'blockquote', 'figure']
 
@@ -271,9 +284,16 @@ def extract_content(url, retries=2):
             else:
                 return None, str(e)
 
-def create_word_doc(title, formatted_data):
+def create_word_doc(title, formatted_data, source_url=None):
     doc = Document()
     doc.add_heading(title, 0)
+
+    if source_url:
+        stamp = doc.add_paragraph()
+        run = stamp.add_run(f"Source: {source_url}  \u2014  extracted {datetime.now():%Y-%m-%d}")
+        run.italic = True
+        run.font.size = Pt(8)
+        run.font.color.rgb = RGBColor(0x66, 0x66, 0x66)
 
     for chunk in formatted_data:
         tag = chunk.get('tag', '')
@@ -312,7 +332,7 @@ def create_word_doc(title, formatted_data):
     bio.seek(0)
     return bio
 
-def create_html(title, formatted_data):
+def create_html(title, formatted_data, source_url=None):
     """Return a BytesIO containing a simple HTML rendering of the extracted content."""
     def _render(content):
         out = []
@@ -339,9 +359,17 @@ def create_html(title, formatted_data):
     parts.append('<head>')
     parts.append('<meta charset="utf-8">')
     parts.append(f'<title>{html.escape(title)}</title>')
+    parts.append('<style>.source-stamp{font-size:.8em;color:#666;font-style:italic;}</style>')
     parts.append('</head>')
     parts.append('<body>')
     parts.append(f'<h1>{html.escape(title)}</h1>')
+
+    if source_url:
+        safe_url = html.escape(source_url)
+        parts.append(
+            f'<p class="source-stamp">Source: <a href="{safe_url}" target="_blank" '
+            f'rel="noopener noreferrer">{safe_url}</a> &mdash; extracted {datetime.now():%Y-%m-%d}</p>'
+        )
 
     in_list = False
     for chunk in formatted_data:
@@ -400,6 +428,7 @@ with st.sidebar:
         st.session_state.total_converted = 0
         st.session_state.active_file = None
         st.session_state.bulk_zip = None
+        st.session_state.bulk_zip_name = None
         st.rerun()
 
 # --- 4 TABS ---
@@ -413,10 +442,10 @@ with tab1:
             if data == "RATE_LIMIT_ERROR":
                 st.error("⚠️ Server is rate-limiting us. Please wait 60 seconds.")
             elif data and isinstance(data, list):
-                st.session_state.active_file = create_word_doc(title, data)
+                st.session_state.active_file = create_word_doc(title, data, source_url=url_input)
                 st.session_state.active_name = f"{clean_filename(title)}.docx"
                 # also prepare an HTML export
-                st.session_state.active_html = create_html(title, data)
+                st.session_state.active_html = create_html(title, data, source_url=url_input)
                 st.session_state.active_html_name = f"{clean_filename(title)}.html"
                 st.session_state.total_converted += 1
                 if title not in st.session_state.history:
@@ -548,19 +577,40 @@ with tab2:
                         else:
                             failed_urls.append({'url': url, 'error': data})
 
+                # Name every file after its URL path so pages stay tellable
+                # apart; dedupe across the whole batch before writing anything.
+                ordered_idx = sorted(results_map.keys())
+                slugs = dedupe_slugs([url_slug(results_map[i][0]) for i in ordered_idx])
+                # Widen the index prefix so large batches still sort correctly.
+                pad = max(2, len(str(len(url_list))))
+
+                manifest_rows = []
+
                 # pack ZIP in original URL order
                 success_count = 0
-                for idx in sorted(results_map.keys()):
+                for slug, idx in zip(slugs, ordered_idx):
                     url, title, data = results_map[idx]
-                    doc_io = create_word_doc(title, data)
-                    html_io = create_html(title, data)
-                    safe_base = f"{idx + 1:02d}_{clean_filename(title)}"
+                    doc_io = create_word_doc(title, data, source_url=url)
+                    html_io = create_html(title, data, source_url=url)
+                    safe_base = f"{idx + 1:0{pad}d}_{slug}"
                     zipf.writestr(f"{safe_base}.docx", doc_io.getvalue())
                     zipf.writestr(f"{safe_base}.html", html_io.getvalue())
+                    manifest_rows.append([idx + 1, safe_base, url, title, 'ok', ''])
                     st.session_state.total_converted += 1
                     if title not in st.session_state.history:
                         st.session_state.history.append(title)
                     success_count += 1
+
+                # Failures belong in the manifest too, so the archive is a
+                # complete record of the run.
+                for item in failed_urls:
+                    manifest_rows.append(['', '', item['url'], '', 'failed', item['error']])
+
+                manifest = io.StringIO()
+                writer = csv.writer(manifest)
+                writer.writerow(['index', 'filename_base', 'source_url', 'page_title', 'status', 'error'])
+                writer.writerows(manifest_rows)
+                zipf.writestr('_manifest.csv', manifest.getvalue())
             finally:
                 zipf.close()
 
@@ -568,6 +618,7 @@ with tab2:
 
             if success_count > 0:
                 st.session_state.bulk_zip = zip_buffer.getvalue()
+                st.session_state.bulk_zip_name = batch_zip_name(url_list)
                 st.success(f"✅ Successfully processed {success_count} of {len(url_list)} URLs")
                 if failed_urls:
                     with st.expander(f"❌ {len(failed_urls)} failed URL(s)"):
@@ -582,7 +633,7 @@ with tab2:
         st.download_button(
             label="📥 Download ZIP Archive",
             data=st.session_state.bulk_zip,
-            file_name="cuimc_batch_files.zip",
+            file_name=st.session_state.bulk_zip_name,
             mime="application/zip"
         )
 
@@ -672,7 +723,7 @@ with tab4:
                         st.error("Text extraction failed or rate limited.")
                         st.stop()
                         
-                    doc_io = create_word_doc(title, data)
+                    doc_io = create_word_doc(title, data, source_url=target_url_all)
                     safe_title = clean_filename(title)
                     master_zip_name = f"{safe_title}_Full_Export.zip"
                     
@@ -686,7 +737,7 @@ with tab4:
                         zip_file.writestr(f"{safe_title}.docx", doc_io.getvalue())
                         # include an HTML export as well
                         try:
-                            html_io = create_html(title, data)
+                            html_io = create_html(title, data, source_url=target_url_all)
                             zip_file.writestr(f"{safe_title}.html", html_io.getvalue())
                         except Exception:
                             # non-fatal: continue packaging
