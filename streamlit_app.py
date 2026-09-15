@@ -407,10 +407,6 @@ def create_html(title, formatted_data, source_url=None):
     bio.seek(0)
     return bio
 
-def clean_filename(title):
-    clean = "".join([c for c in title if c.isalnum() or c==' ']).strip().replace(' ', '_')
-    return clean if clean else "extracted_content"
-
 # --- 5. APP LAYOUT ---
 apply_custom_style()
 
@@ -443,10 +439,10 @@ with tab1:
                 st.error("⚠️ Server is rate-limiting us. Please wait 60 seconds.")
             elif data and isinstance(data, list):
                 st.session_state.active_file = create_word_doc(title, data, source_url=url_input)
-                st.session_state.active_name = f"{clean_filename(title)}.docx"
+                st.session_state.active_name = f"{url_slug(url_input)}.docx"
                 # also prepare an HTML export
                 st.session_state.active_html = create_html(title, data, source_url=url_input)
-                st.session_state.active_html_name = f"{clean_filename(title)}.html"
+                st.session_state.active_html_name = f"{url_slug(url_input)}.html"
                 st.session_state.total_converted += 1
                 if title not in st.session_state.history:
                     st.session_state.history.append(title)
@@ -656,15 +652,9 @@ with tab3:
                 # Use the shared scraper helper
                 img_results, img_failures = scrape_images_from_page(target_url_img, min_w=min_width, min_h=min_height)
 
-                # Try to name the ZIP after the page
-                try:
-                    sampled_title, _ = extract_content(target_url_img)
-                    page_name = sampled_title or target_url_img
-                except Exception:
-                    url_parts = [p for p in target_url_img.split('/') if p]
-                    page_name = url_parts[-1] if url_parts else "Images"
-
-                zip_filename = f"{clean_filename(page_name)}.zip"
+                # Name the ZIP after the URL path. This used to re-fetch the
+                # whole page just to read its title; the slug needs no network.
+                zip_filename = f"{url_slug(target_url_img)}_images.zip"
 
                 if not img_results:
                     st.warning("No images found matching criteria.")
@@ -724,8 +714,8 @@ with tab4:
                         st.stop()
                         
                     doc_io = create_word_doc(title, data, source_url=target_url_all)
-                    safe_title = clean_filename(title)
-                    master_zip_name = f"{safe_title}_Full_Export.zip"
+                    safe_title = url_slug(target_url_all)
+                    master_zip_name = f"{safe_title}_full-export.zip"
                     
                     # 2. Grab the Images using the shared helper
                     extracted_images, image_failures = scrape_images_from_page(target_url_all, min_w=min_w, min_h=min_h)
