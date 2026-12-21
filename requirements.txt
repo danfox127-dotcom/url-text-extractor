@@ -1,7 +1,7 @@
-streamlit
-requests
-beautifulsoup4
-python-docx
-Pillow
-altair
-pandas
+streamlit>=1.43,<2
+requests>=2.31
+beautifulsoup4>=4.12
+python-docx>=1.1
+Pillow>=10
+pandas>=2
+openpyxl>=3.1
