@@ -59,13 +59,21 @@ def _ws(text):
     return re.sub(r'\s+', ' ', _CONTROL_RE.sub('', text or ''))
 
 
+_SAFE_SCHEMES = {'http', 'https', 'mailto', 'tel'}
+_URL_JUNK_RE = re.compile(r'[\x00-\x20\x7f]')
+
+
 def _abs_href(href, base):
+    """Absolute link target, or None. Allow-lists schemes after resolving, so
+    'java\tscript:' and similar tricks cannot reach the HTML export."""
     href = (href or '').strip()
-    if not href or href.lower().startswith('javascript:'):
+    if not href or href.startswith('#'):
         return None
-    if href.startswith('#'):
+    resolved = urljoin(base, href)
+    scheme = urlparse(_URL_JUNK_RE.sub('', resolved)).scheme.lower()
+    if scheme not in _SAFE_SCHEMES:
         return None
-    return urljoin(base, href)
+    return resolved
 
 
 def normalize_url(u):

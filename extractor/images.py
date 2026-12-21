@@ -5,7 +5,7 @@ import re
 from dataclasses import dataclass
 from urllib.parse import unquote, urlparse
 
-from PIL import Image, UnidentifiedImageError
+from PIL import Image
 
 # Whole filename/path tokens that mark decoration rather than content. Matched
 # as tokens, not substrings, so "bgcolor-study.jpg" or "lexicon.png" survive.
@@ -16,6 +16,8 @@ JUNK_TOKENS = {
     'chevron', 'loader', 'spinner', 'placeholder',
 }
 _SKIP_EXTS = {'.svg', '.ico'}
+# Anything larger is a poster-sized print file or a decompression bomb.
+MAX_PIXELS = 60_000_000
 _FORMAT_EXT = {'JPEG': 'jpg', 'PNG': 'png', 'WEBP': 'webp', 'GIF': 'gif',
                'TIFF': 'tif', 'BMP': 'bmp', 'AVIF': 'avif'}
 
@@ -90,13 +92,18 @@ def process_images(refs, fetcher, min_w=200, min_h=150, keep_original=False,
             continue
         try:
             image = Image.open(io.BytesIO(raw))
+            w, h = image.size
+            res.width, res.height = w, h
+            # Check the header's dimensions before decoding: a small file can
+            # declare billions of pixels (a decompression bomb).
+            if w * h > MAX_PIXELS:
+                res.status, res.reason = 'failed', f"too many pixels ({w}x{h})"
+                continue
             image.load()
-        except (UnidentifiedImageError, OSError) as e:
+        except Exception as e:  # PIL raises many types, incl. DecompressionBombError
             res.status, res.reason = 'failed', f"not a readable image: {e}"[:200]
             continue
 
-        w, h = image.size
-        res.width, res.height = w, h
         if w < min_w or h < min_h:
             res.reason = f"smaller than {min_w}x{min_h}"
             continue

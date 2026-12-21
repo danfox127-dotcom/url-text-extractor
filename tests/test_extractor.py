@@ -347,3 +347,108 @@ def test_url_guard():
     check_url_allowed('https://www.cuimc.columbia.edu/', domains=['columbia.edu'], resolve=False)
     with pytest.raises(FetchError):
         check_url_allowed('https://notcolumbia.edu/', domains=['columbia.edu'], resolve=False)
+
+
+class _RedirectSession:
+    """Fake requests session: serves canned responses by URL."""
+    def __init__(self, routes):
+        self.routes, self.calls = routes, []
+
+    def get(self, url, **kwargs):
+        import requests
+        assert kwargs.get('allow_redirects') is False
+        self.calls.append(url)
+        status, headers, body = self.routes[url]
+        r = requests.Response()
+        r.status_code, r.url, r.raw = status, url, io.BytesIO(body)
+        r.headers.update(headers)
+        return r
+
+
+# Public IP literals need no DNS, so these run offline.
+PUB = 'http://93.184.215.14'
+
+
+def test_redirect_into_private_address_is_blocked():
+    from extractor.fetch import Fetcher
+    sess = _RedirectSession({PUB + '/a': (302, {'Location': 'http://169.254.169.254/latest/'}, b'')})
+    with pytest.raises(FetchError, match='non-public'):
+        Fetcher(session=sess).get_page(PUB + '/a')
+    assert sess.calls == [PUB + '/a']  # never requested the private hop
+
+
+def test_redirects_are_followed_and_checked_per_hop():
+    from extractor.fetch import Fetcher
+    sess = _RedirectSession({
+        PUB + '/a': (301, {'Location': '/b'}, b''),
+        PUB + '/b': (200, {'Content-Type': 'text/html'}, '<p>café</p>'.encode('utf-8')),
+    })
+    resp = Fetcher(session=sess).get_page(PUB + '/a')
+    assert resp.final_url == PUB + '/b' and 'café' in resp.text
+
+
+def test_redirect_loop_gives_up():
+    from extractor.fetch import Fetcher
+    sess = _RedirectSession({PUB + '/a': (302, {'Location': PUB + '/a'}, b'')})
+    with pytest.raises(FetchError, match='redirects'):
+        Fetcher(session=sess).get_page(PUB + '/a')
+
+
+def test_decode_body_without_charset():
+    from extractor.fetch import decode_body
+    import requests
+    r = requests.Response()
+    r.headers['Content-Type'] = 'text/html'
+    assert decode_body('café'.encode('utf-8'), r) == 'café'
+    assert decode_body('café'.encode('cp1252'), r) == 'café'
+    assert decode_body(b'<meta charset="iso-8859-1"><p>caf\xe9', r).endswith('café')
+
+
+def test_unsafe_link_schemes_dropped():
+    p = parse_page('<p><a href="java\tscript:alert(1)">a</a> <a href=" JAVASCRIPT:x">b</a> '
+                   '<a href="data:text/html,x">c</a> <a href="mailto:a@b.org">d</a></p>',
+                   'https://x.org/')
+    hrefs = [r['href'] for r in p.chunks[0]['runs'] if r['href']]
+    assert hrefs == ['mailto:a@b.org']
+
+
+def test_csv_formula_injection_neutralised(tmp_path):
+    f = FakeFetcher(pages={'https://x.org/a': '<title>=HYPERLINK("http://evil")</title><p>x</p>'})
+    result = run_batch(['https://x.org/a'], RunOptions(images=False, formats=('md',)),
+                       fetcher=f, out_dir=tmp_path)
+    with zipfile.ZipFile(result.zip_path) as zf:
+        row = _read_csv(zf, '_inventory.csv')[0]
+    assert row['title_tag'].startswith("'=")
+
+
+def test_decompression_bomb_rejected(monkeypatch):
+    import extractor.images as images_mod
+    monkeypatch.setattr(images_mod, 'MAX_PIXELS', 100)
+    f = FakeFetcher(images={'https://x.org/big.png': _png(400, 300)})
+    res = process_images([ImageRef('https://x.org/big.png')], f)
+    assert res[0].status == 'failed' and 'too many pixels' in res[0].reason
+
+
+def test_connect_time_guard_blocks_private_peer():
+    from extractor.fetch import Fetcher
+    # Skips the DNS pre-check to simulate rebinding: only the socket guard is left.
+    import extractor.fetch as fetch_mod
+    import socket
+    listener = socket.socket()
+    listener.bind(('127.0.0.1', 0))
+    listener.listen(1)
+    port = listener.getsockname()[1]
+    f = Fetcher()
+    orig = fetch_mod.check_url_allowed
+    fetch_mod.check_url_allowed = lambda *a, **k: None
+    try:
+        with pytest.raises(FetchError, match='non-public'):
+            f.get_page(f'http://127.0.0.1:{port}/')
+        listener.settimeout(0.5)
+        conn, _ = listener.accept()   # the TCP connect happened...
+        conn.settimeout(0.5)
+        assert conn.recv(100) == b''  # ...but no request bytes were ever sent
+        conn.close()
+    finally:
+        fetch_mod.check_url_allowed = orig
+        listener.close()

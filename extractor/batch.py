@@ -123,8 +123,12 @@ def process_page(index, url, name, slug, fetcher, opts, budget, foldered):
             except Exception as e:
                 page.warnings.append(f"{fmt} export failed: {e}")
     if opts.images and page.images:
-        out.images = process_images(page.images, fetcher, opts.min_w, opts.min_h,
-                                    keep_original=opts.keep_original, budget=budget)
+        try:
+            out.images = process_images(page.images, fetcher, opts.min_w, opts.min_h,
+                                        keep_original=opts.keep_original, budget=budget)
+        except Exception as e:  # never let one page's images sink the run
+            page.warnings.append(f"image extraction failed: {e}"[:300])
+            out.images = []
         for img in out.images:
             if img.status == 'saved':
                 img.filename = f"{prefix}images/{img.filename}"
@@ -133,11 +137,19 @@ def process_page(index, url, name, slug, fetcher, opts, budget, foldered):
     return out
 
 
+def _csv_safe(value):
+    """Stop spreadsheet apps treating scraped text as a formula: a page title
+    like '=HYPERLINK(...)' would otherwise run when the CSV is opened."""
+    if isinstance(value, str) and value[:1] in ('=', '+', '-', '@', '\t', '\r'):
+        return "'" + value
+    return value
+
+
 def _csv_bytes(fields, rows):
     buf = io.StringIO()
     writer = csv.DictWriter(buf, fieldnames=fields, extrasaction='ignore')
     writer.writeheader()
-    writer.writerows(rows)
+    writer.writerows({k: _csv_safe(v) for k, v in row.items()} for row in rows)
     # BOM so Excel opens accented titles correctly.
     return buf.getvalue().encode('utf-8-sig')
 
